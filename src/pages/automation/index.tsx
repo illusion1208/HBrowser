@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Badge, Button, Card, Tooltip } from "@proxyshard/shardx-ui-kit";
+import { Badge, Button, Tooltip } from "@proxyshard/shardx-ui-kit";
 import { PageBody, PageHeader } from "../../widgets/PageHeader";
 import { AddIcon, UploadIcon } from "../../shared/icons";
 import { FileTooBig, MB } from "../../shared/lib/pickFile";
@@ -15,6 +15,7 @@ import { ProjectsList } from "./ProjectsList";
 import { exportProject, reviewBeforeRun, startProjectRun } from "../../features/automation-run";
 import { ModulesDialog, useModulesAwaiting } from "../../features/automation-modules";
 import { useT } from "../../shared/i18n";
+import { AutomationHub } from "./AutomationHub";
 import { ReviewDialog, markReviewed, markUnreviewed, reviewLines, type ReviewLine } from "../../features/automation-review";
 import { showMeAround } from "../../features/tour";
 
@@ -64,18 +65,7 @@ export function AutomationPage() {
   const loading = useHeldLoading(!openId && (status === "idle" || status === "loading"));
 
   if (status === "ready" && !available) {
-    return (
-      <>
-        <PageHeader title={t("automation.title")} />
-        <PageBody>
-          <Card className="p-8 text-center">
-            <p className="m-0 text-balance text-body text-text-soft-400">
-              {t("automation.notBuilt")}
-            </p>
-          </Card>
-        </PageBody>
-      </>
-    );
+    return <AutomationHub />;
   }
 
   if (openId) return <ProjectEditor />;

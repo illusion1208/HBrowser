@@ -29,6 +29,7 @@ mod ext_updates;
 mod launcher_update;
 mod publisher;
 mod warmup;
+mod plugins;
 // A live end-to-end check against a real team server and engine, run by hand (macOS, Linux).
 #[cfg(all(test, unix))]
 mod live_e2e;
@@ -3288,6 +3289,19 @@ pub fn run() {
             warmup::warmup_push_idea_hvideo,
             warmup::channel_sync_profile,
             warmup::channel_sync_all,
+            plugins::plugin_list,
+            plugins::plugin_read_doc,
+            plugins::plugin_import,
+            plugins::plugin_create_template,
+            plugins::plugin_delete,
+            plugins::plugin_run,
+            plugins::plugin_stop,
+            plugins::plugin_runs,
+            plugins::plugin_clear_history,
+            plugins::plugin_schedules_list,
+            plugins::plugin_schedule_save,
+            plugins::plugin_schedule_delete,
+            plugins::plugin_schedule_toggle,
         ])
         .setup(|app| {
             let _ = APP_HANDLE.set(app.handle().clone());
@@ -3390,6 +3404,8 @@ pub fn run() {
             // Projects due on a schedule, started on this computer.
             #[cfg(feature = "automation")]
             schedule::start();
+            // Automation Hub plugins & skills scheduler.
+            plugins::start_scheduler(app.handle().clone());
 
             // Trash older than its week.
             match space::trash::purge_expired() {

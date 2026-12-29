@@ -6,6 +6,7 @@ import {
   FOLDER_ICON_GLYPHS,
   MoreIcon,
   NavBookmarksIcon,
+  NavAutomationIcon,
   NavBrowsersIcon,
   NavExtensionsIcon,
   NavFingerprintsIcon,
@@ -1056,6 +1057,7 @@ export function Sidebar() {
           <PageItem id="channels" label="Hồ sơ Kênh" icon={<IdCardIcon className="size-3.5" />} compact={compact} />
           <PageItem id="publisher" label="Hvideo Publisher" icon={<UploadIcon className="size-3.5" />} compact={compact} />
           <PageItem id="warmup" label="Nuôi Profile" icon={<NavPatchLogIcon className="size-3.5" />} compact={compact} />
+          <PageItem id="automation" label="Automation" icon={<NavAutomationIcon className="size-3.5" />} compact={compact} />
           <PageItem id="proxies" label={t("sidebar.navProxies")} icon={<RouteIcon className="size-3.5" />} compact={compact} />
           <PageItem id="fingerprints" label={t("sidebar.navFingerprints")} icon={<NavFingerprintsIcon className="size-3.5" />} compact={compact} />
           <ExtensionsItem compact={compact} />
