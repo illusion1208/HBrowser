@@ -39,6 +39,7 @@ import {
   pluginDelete,
   pluginImport,
   pluginReadDoc,
+  pluginRestoreDefaults,
   pluginRun,
   pluginScheduleDelete,
   pluginScheduleSave,
@@ -53,7 +54,7 @@ import {
 import { useAutomationHub } from "./useAutomationHub";
 
 type HubTab = "plugins" | "schedules" | "history";
-type CategoryFilter = "all" | "scheduler" | "flow" | "custom";
+type CategoryFilter = "all" | "browser" | "network" | "account" | "utility" | "custom";
 
 function formatTime(ms: number | null | undefined): string {
   if (!ms) return "—";
@@ -99,12 +100,31 @@ function statusBadgeMeta(status: string): {
 
 function categoryLabel(cat: string): string {
   switch (cat) {
-    case "scheduler":
-      return "Scheduler";
-    case "flow":
-      return "Flow";
+    case "browser":
+      return "Trình duyệt";
+    case "network":
+      return "Mạng";
+    case "account":
+      return "Tài khoản";
+    case "utility":
+      return "Tiện ích";
     default:
-      return "Custom";
+      return "Tùy chỉnh";
+  }
+}
+
+function categoryBadgeColor(cat: string): "primary" | "information" | "success" | "warning" | "gray" {
+  switch (cat) {
+    case "browser":
+      return "primary";
+    case "network":
+      return "information";
+    case "account":
+      return "success";
+    case "utility":
+      return "warning";
+    default:
+      return "gray";
   }
 }
 
@@ -279,6 +299,16 @@ export function AutomationHub() {
     }
   };
 
+  const handleRestoreDefaults = async () => {
+    try {
+      await pluginRestoreDefaults(true);
+      await refresh();
+      toast.ok("Đã khôi phục các plugin mặc định còn thiếu.");
+    } catch (e) {
+      toast.fail({ title: "Không khôi phục được plugin mặc định", detail: e });
+    }
+  };
+
   const handleOpenDoc = async (plugin: PluginInfo) => {
     try {
       const content = await pluginReadDoc(plugin.id);
@@ -388,6 +418,17 @@ export function AutomationHub() {
         title="Automation"
         after={
           <div className="flex flex-wrap items-center gap-2">
+            {plugins.length < 5 && (
+              <Button
+                variant="neutral"
+                mode="ghost"
+                size="xsmall"
+                leftIcon={<RefreshIcon className="size-3.5" />}
+                onClick={() => void handleRestoreDefaults()}
+              >
+                Khôi phục mặc định
+              </Button>
+            )}
             <Button
               variant="neutral"
               mode="stroke"
@@ -440,14 +481,13 @@ export function AutomationHub() {
               value={tab}
               onChange={(v) => setTab(v as HubTab)}
               items={[
-                { value: "plugins", label: `Plugins & Skills (${plugins.length})` },
+                { value: "plugins", label: `Plugins (${plugins.length})` },
                 { value: "schedules", label: `Lịch chạy (${schedules.length})` },
                 { value: "history", label: `Lịch sử chạy (${runs.length})` },
               ]}
             />
             <span className="text-help text-text-soft-400">
-              Tự động nạp script từ <code className="mono">portable-data/plugins</code> và{" "}
-              <code className="mono">~/.gemini/config/skills</code>
+              Quản lý & chạy plugin riêng trong <code className="mono">portable-data/plugins</code>
             </span>
           </div>
 
@@ -463,7 +503,7 @@ export function AutomationHub() {
               <div className="flex flex-col gap-2.5">
                 <Input
                   inputSize="xsmall"
-                  placeholder="Tìm plugin hoặc skill..."
+                  placeholder="Tìm plugin..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -475,9 +515,11 @@ export function AutomationHub() {
                   onChange={(v) => setCategory(v as CategoryFilter)}
                   items={[
                     { value: "all", label: "Tất cả" },
-                    { value: "scheduler", label: "Scheduler" },
-                    { value: "flow", label: "Flow" },
-                    { value: "custom", label: "Custom" },
+                    { value: "browser", label: "Trình duyệt" },
+                    { value: "network", label: "Mạng" },
+                    { value: "account", label: "Tài khoản" },
+                    { value: "utility", label: "Tiện ích" },
+                    { value: "custom", label: "Khác" },
                   ]}
                 />
 
@@ -486,11 +528,11 @@ export function AutomationHub() {
                     <EmptyState
                       icon={<NavAutomationIcon />}
                       title="Chưa có plugin phù hợp"
-                      hint="Tạo plugin mẫu hoặc import thư mục / file .zip."
+                      hint="Tạo plugin mẫu, import file .zip / thư mục, hoặc khôi phục bộ plugin mặc định."
                       action={{
-                        label: "Tạo plugin mẫu",
-                        icon: <AddIcon />,
-                        onClick: () => setTemplateOpen(true),
+                        label: "Khôi phục mặc định",
+                        icon: <RefreshIcon />,
+                        onClick: () => void handleRestoreDefaults(),
                       }}
                     />
                   </Card>
@@ -537,13 +579,7 @@ export function AutomationHub() {
                             </div>
                           </div>
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            <Badge
-                              color={p.source === "skill" ? "information" : "success"}
-                              size="small"
-                            >
-                              {p.source === "skill" ? "Skill" : "Plugin"}
-                            </Badge>
-                            <Badge color="gray" size="small">
+                            <Badge color={categoryBadgeColor(p.category)} size="small">
                               {categoryLabel(p.category)}
                             </Badge>
                             <span className="text-micro text-text-soft-400">
@@ -563,8 +599,8 @@ export function AutomationHub() {
                   <Card padding="md">
                     <EmptyState
                       icon={<NavAutomationIcon />}
-                      title="Chọn một plugin hoặc skill"
-                      hint="Chọn mục ở danh sách bên trái để cấu hình tham số, chạy ngay hoặc đặt lịch."
+                      title="Chọn một plugin"
+                      hint="Chọn plugin ở danh sách bên trái để cấu hình tham số, chạy ngay hoặc đặt lịch."
                     />
                   </Card>
                 ) : (
@@ -576,11 +612,8 @@ export function AutomationHub() {
                             <h2 className="m-0 text-panel-title text-text-strong-950">
                               {selectedPlugin.name}
                             </h2>
-                            <Badge
-                              color={selectedPlugin.source === "skill" ? "information" : "success"}
-                              size="small"
-                            >
-                              {selectedPlugin.source === "skill" ? "AI Skill" : "Plugin"}
+                            <Badge color={categoryBadgeColor(selectedPlugin.category)} size="small">
+                              {categoryLabel(selectedPlugin.category)}
                             </Badge>
                             <Badge color="gray" size="small">
                               v{selectedPlugin.version}
@@ -998,9 +1031,9 @@ export function AutomationHub() {
                   <EmptyState
                     icon={<ClockIcon />}
                     title="Chưa có lịch chạy tự động"
-                    hint="Vào tab Plugins & Skills, chọn hành động và bấm “Đặt lịch”."
+                    hint="Vào tab Plugins, chọn hành động và bấm “Đặt lịch”."
                     action={{
-                      label: "Về Plugins & Skills",
+                      label: "Về tab Plugins",
                       onClick: () => setTab("plugins"),
                     }}
                   />

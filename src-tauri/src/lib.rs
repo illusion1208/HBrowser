@@ -3290,6 +3290,7 @@ pub fn run() {
             warmup::channel_sync_profile,
             warmup::channel_sync_all,
             plugins::plugin_list,
+            plugins::plugin_restore_defaults,
             plugins::plugin_read_doc,
             plugins::plugin_import,
             plugins::plugin_create_template,

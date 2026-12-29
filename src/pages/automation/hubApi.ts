@@ -36,8 +36,8 @@ export type PluginInfo = {
   name: string;
   description: string;
   version: string;
-  source: "skill" | "plugin" | string;
-  category: "scheduler" | "flow" | "custom" | string;
+  source: "plugin" | string;
+  category: "browser" | "network" | "account" | "utility" | "custom" | string;
   root_dir: string;
   entry_path: string;
   runtime: "python" | "node" | "shell" | string;
@@ -97,6 +97,9 @@ export type PluginSchedule = {
 };
 
 export const pluginList = () => invoke<PluginInfo[]>("plugin_list");
+
+export const pluginRestoreDefaults = (force = false) =>
+  invoke<PluginInfo[]>("plugin_restore_defaults", { force });
 
 export const pluginReadDoc = (pluginId: string) =>
   invoke<string>("plugin_read_doc", { pluginId });

@@ -164,6 +164,7 @@ const RULES: &[(&str, Need)] = &[
     ("profile_set_account_info", Off),
     // Automation Hub plugins & local skill scripts run only on this machine.
     ("plugin_list", Off),
+    ("plugin_restore_defaults", Off),
     ("plugin_read_doc", Off),
     ("plugin_import", Off),
     ("plugin_create_template", Off),

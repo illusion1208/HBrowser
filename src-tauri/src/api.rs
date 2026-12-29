@@ -50,7 +50,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn mint(secret: &str, ttl_secs: u64) -> Result<String, String> {
+pub(crate) fn mint(secret: &str, ttl_secs: u64) -> Result<String, String> {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     let now = unix_now();
     let claims = Claims {

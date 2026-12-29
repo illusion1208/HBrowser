@@ -1,6 +1,8 @@
-//! Automation Hub: discovers HBrowser plugins & local AI skill scripts,
-//! imports .zip/folder plugins, creates starter templates, runs actions with
-//! live streaming logs, and fires scheduled runs in the background.
+//! Automation Hub: manages and runs HBrowser's own standalone plugins stored
+//! in `portable-data/plugins/` with live streaming logs, safe .zip/folder import,
+//! starter templates, 5 built-in utility plugins, and a background scheduler.
+
+mod builtins;
 
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, Local, NaiveTime, TimeZone, Timelike};
@@ -197,6 +199,8 @@ struct PluginsState {
     schedules: Vec<PluginSchedule>,
     #[serde(default)]
     history: Vec<PluginRunRecord>,
+    #[serde(default)]
+    seeded_builtins: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,11 +254,6 @@ fn state_path() -> Result<PathBuf> {
     Ok(crate::store::config_root()?.join(STATE_FILE_NAME))
 }
 
-fn skills_dir() -> Option<PathBuf> {
-    let p = dirs::home_dir()?.join(".gemini").join("config").join("skills");
-    p.is_dir().then_some(p)
-}
-
 fn load_state() -> PluginsState {
     let _g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(path) = state_path() else {
@@ -293,6 +292,11 @@ where
     Ok(out)
 }
 
+fn seed_builtins(force: bool) -> Result<usize> {
+    let pdir = plugins_dir()?;
+    mutate_state(|st| Ok(builtins::ensure_builtins_seeded(&pdir, &mut st.seeded_builtins, force)))
+}
+
 fn slugify(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -315,7 +319,13 @@ fn slugify(raw: &str) -> String {
 }
 
 fn runtime_from_ext(path: &Path) -> String {
-    match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "py" => "python".to_string(),
         "js" | "mjs" | "cjs" => "node".to_string(),
         "ps1" | "sh" | "bat" | "cmd" => "shell".to_string(),
@@ -323,40 +333,8 @@ fn runtime_from_ext(path: &Path) -> String {
     }
 }
 
-fn parse_frontmatter(md: &str) -> (Option<String>, Option<String>) {
-    let trimmed = md.trim_start_matches('\u{feff}');
-    let Some(rest) = trimmed.strip_prefix("---") else {
-        return (None, None);
-    };
-    let rest = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')).unwrap_or(rest);
-    let end = rest
-        .find("\n---")
-        .or_else(|| rest.find("\r\n---"));
-    let Some(end_idx) = end else {
-        return (None, None);
-    };
-    let block = &rest[..end_idx];
-    let mut name = None;
-    let mut desc = None;
-    for line in block.lines() {
-        let line = line.trim();
-        if let Some(v) = line.strip_prefix("name:") {
-            let v = v.trim().trim_matches('"').trim_matches('\'');
-            if !v.is_empty() {
-                name = Some(v.to_string());
-            }
-        } else if let Some(v) = line.strip_prefix("description:") {
-            let v = v.trim().trim_matches('"').trim_matches('\'');
-            if !v.is_empty() {
-                desc = Some(v.to_string());
-            }
-        }
-    }
-    (name, desc)
-}
-
 fn doc_path_of(root: &Path) -> Option<PathBuf> {
-    for name in ["SKILL.md", "README.md", "readme.md"] {
+    for name in ["README.md", "readme.md", "SKILL.md"] {
         let p = root.join(name);
         if p.is_file() {
             return Some(p);
@@ -378,7 +356,11 @@ fn first_script_entry(root: &Path) -> Option<PathBuf> {
             .filter(|p| {
                 p.is_file()
                     && matches!(
-                        p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                        p.extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .as_str(),
                         "py" | "js" | "mjs" | "cjs" | "ps1" | "sh"
                     )
             })
@@ -391,372 +373,7 @@ fn first_script_entry(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn arg_text(name: &str, flag: &str, label: &str, required: bool, placeholder: &str, help: &str) -> PluginArgSpec {
-    PluginArgSpec {
-        name: name.to_string(),
-        flag: flag.to_string(),
-        label: label.to_string(),
-        kind: "text".to_string(),
-        required,
-        default_value: String::new(),
-        placeholder: placeholder.to_string(),
-        options: Vec::new(),
-        help: help.to_string(),
-    }
-}
-
-fn arg_textarea(name: &str, flag: &str, label: &str, required: bool, placeholder: &str) -> PluginArgSpec {
-    PluginArgSpec {
-        name: name.to_string(),
-        flag: flag.to_string(),
-        label: label.to_string(),
-        kind: "textarea".to_string(),
-        required,
-        default_value: String::new(),
-        placeholder: placeholder.to_string(),
-        options: Vec::new(),
-        help: String::new(),
-    }
-}
-
-fn arg_file(name: &str, flag: &str, label: &str, required: bool, placeholder: &str) -> PluginArgSpec {
-    PluginArgSpec {
-        name: name.to_string(),
-        flag: flag.to_string(),
-        label: label.to_string(),
-        kind: "file".to_string(),
-        required,
-        default_value: String::new(),
-        placeholder: placeholder.to_string(),
-        options: Vec::new(),
-        help: String::new(),
-    }
-}
-
-fn arg_bool(name: &str, flag: &str, label: &str, default_on: bool, help: &str) -> PluginArgSpec {
-    PluginArgSpec {
-        name: name.to_string(),
-        flag: flag.to_string(),
-        label: label.to_string(),
-        kind: "boolean".to_string(),
-        required: false,
-        default_value: if default_on { "true".to_string() } else { "false".to_string() },
-        placeholder: String::new(),
-        options: Vec::new(),
-        help: help.to_string(),
-    }
-}
-
-fn arg_select(name: &str, flag: &str, label: &str, options: &[&str], default_val: &str) -> PluginArgSpec {
-    PluginArgSpec {
-        name: name.to_string(),
-        flag: flag.to_string(),
-        label: label.to_string(),
-        kind: "select".to_string(),
-        required: false,
-        default_value: default_val.to_string(),
-        placeholder: String::new(),
-        options: options.iter().map(|s| (*s).to_string()).collect(),
-        help: String::new(),
-    }
-}
-
-fn arg_number(name: &str, flag: &str, label: &str, default_val: &str, help: &str) -> PluginArgSpec {
-    PluginArgSpec {
-        name: name.to_string(),
-        flag: flag.to_string(),
-        label: label.to_string(),
-        kind: "number".to_string(),
-        required: false,
-        default_value: default_val.to_string(),
-        placeholder: String::new(),
-        options: Vec::new(),
-        help: help.to_string(),
-    }
-}
-
-fn preset_for_skill(id: &str, root: &Path) -> Option<(&'static str, &'static str, &'static str, PathBuf, Vec<PluginActionSpec>)> {
-    let (name, category, rel_entry, actions) = match id {
-        "tiktok-shardx-scheduler" => (
-            "TikTok Scheduler",
-            "scheduler",
-            "scripts/tiktok_shardx.py",
-            vec![
-                PluginActionSpec {
-                    id: "inspect".into(),
-                    label: "Kiểm tra TikTok Studio".into(),
-                    description: "Mở trang upload TikTok Studio, chụp ảnh và kiểm tra selector.".into(),
-                    subcommand: Some("inspect".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_bool("restart_if_no_cdp", "--restart-if-no-cdp", "Khởi động lại nếu thiếu CDP", false, ""),
-                        arg_text("out", "--out", "File ảnh đầu ra", false, "tiktok_inspect.png", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "upload".into(),
-                    label: "Đăng / Lên lịch video TikTok".into(),
-                    description: "Upload 1 video lên TikTok Studio (hỗ trợ gắn nhạc, lưu nháp hoặc hẹn giờ).".into(),
-                    subcommand: Some("upload".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_file("video", "--video", "File video", true, r"D:\videos\clip.mp4"),
-                        arg_textarea("caption", "--caption", "Caption", true, "Nội dung bài đăng #hashtag"),
-                        arg_text("schedule", "--schedule", "Lịch đăng", false, "2026-12-30 18:00", "Định dạng YYYY-MM-DD HH:MM (cách hiện tại 15 phút – 10 ngày, bội số 5 phút)."),
-                        arg_text("sound", "--sound", "Tìm nhạc nền", false, "GTA 6 Vice City", ""),
-                        arg_text("sound_match", "--sound-match", "Khớp tên bài nhạc", false, "", ""),
-                        arg_number("sound_db", "--sound-db", "Âm lượng nhạc (dB)", "-18.0", "Từ -60 đến 20 (mặc định -18 dB)."),
-                        arg_bool("draft", "--draft", "Lưu nháp (Draft)", false, "Chỉ lưu bản nháp, không đăng công khai."),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "profiles".into(),
-                    label: "Liệt kê profile & CDP".into(),
-                    description: "Xem danh sách profile HBrowser và trạng thái cổng CDP.".into(),
-                    subcommand: Some("profiles".into()),
-                    uses_profile: false,
-                    profile_flag: None,
-                    args: Vec::new(),
-                },
-            ],
-        ),
-        "youtube-shardx-scheduler" => (
-            "YouTube Shorts Scheduler",
-            "scheduler",
-            "scripts/youtube_shardx.py",
-            vec![
-                PluginActionSpec {
-                    id: "inspect".into(),
-                    label: "Kiểm tra YouTube Studio".into(),
-                    description: "Mở dashboard Shorts trên YouTube Studio qua CDP.".into(),
-                    subcommand: Some("inspect".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_text("channel_id", "--channel-id", "Channel ID", false, "UC...", "Để trống nếu dùng mặc định trong config.local.json."),
-                        arg_bool("restart_if_no_cdp", "--restart-if-no-cdp", "Khởi động lại nếu thiếu CDP", false, ""),
-                        arg_text("out", "--out", "File ảnh đầu ra", false, "yt_inspect.png", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "upload".into(),
-                    label: "Đăng / Lên lịch YouTube Short".into(),
-                    description: "Upload và đặt lịch hoặc đăng ngay 1 YouTube Short.".into(),
-                    subcommand: Some("upload".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_file("video", "--video", "File video", true, r"D:\videos\short.mp4"),
-                        arg_text("title", "--title", "Tiêu đề", true, "Tiêu đề video Shorts", ""),
-                        arg_textarea("description", "--description", "Mô tả", false, "Mô tả & hashtag..."),
-                        arg_text("schedule", "--schedule", "Lịch đăng", false, "2026-12-30 19:00", "Định dạng YYYY-MM-DD HH:MM (cách ít nhất 15 phút)."),
-                        arg_select("visibility", "--visibility", "Chế độ hiển thị", &["public", "unlisted", "private"], "public"),
-                        arg_text("channel_id", "--channel-id", "Channel ID", false, "", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "profiles".into(),
-                    label: "Liệt kê profile & CDP".into(),
-                    description: "Xem danh sách profile HBrowser và trạng thái CDP.".into(),
-                    subcommand: Some("profiles".into()),
-                    uses_profile: false,
-                    profile_flag: None,
-                    args: Vec::new(),
-                },
-            ],
-        ),
-        "facebook-shardx-scheduler" => (
-            "Facebook Reels Scheduler",
-            "scheduler",
-            "scripts/facebook_shardx.py",
-            vec![
-                PluginActionSpec {
-                    id: "inspect".into(),
-                    label: "Kiểm tra Meta Business Suite".into(),
-                    description: "Xem các Facebook Page Reels đang hẹn lịch.".into(),
-                    subcommand: Some("inspect".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_text("page_name", "--page-name", "Tên Page", false, "", ""),
-                        arg_text("page_id", "--page-id", "Page ID", false, "", ""),
-                        arg_bool("restart_if_no_cdp", "--restart-if-no-cdp", "Khởi động lại nếu thiếu CDP", false, ""),
-                        arg_text("out", "--out", "File ảnh đầu ra", false, "fb_mbs_inspect.png", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "upload".into(),
-                    label: "Đăng / Lên lịch Facebook Reel".into(),
-                    description: "Upload 1 Reel lên Facebook Page qua Meta Business Suite.".into(),
-                    subcommand: Some("upload".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_file("video", "--video", "File video", true, r"D:\videos\reel.mp4"),
-                        arg_textarea("caption", "--caption", "Caption", true, "Nội dung Facebook Reel..."),
-                        arg_text("schedule", "--schedule", "Lịch đăng", false, "2026-12-30 20:00", "Định dạng YYYY-MM-DD HH:MM (cách 20 phút – 29 ngày)."),
-                        arg_text("page_name", "--page-name", "Tên Page", false, "", ""),
-                        arg_text("page_id", "--page-id", "Page ID", false, "", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "profiles".into(),
-                    label: "Liệt kê profile & CDP".into(),
-                    description: "Xem danh sách profile HBrowser và trạng thái CDP.".into(),
-                    subcommand: Some("profiles".into()),
-                    uses_profile: false,
-                    profile_flag: None,
-                    args: Vec::new(),
-                },
-            ],
-        ),
-        "instagram-shardx-scheduler" => (
-            "Instagram Reels Scheduler",
-            "scheduler",
-            "scripts/instagram_shardx.py",
-            vec![
-                PluginActionSpec {
-                    id: "inspect".into(),
-                    label: "Kiểm tra Instagram Reels".into(),
-                    description: "Kiểm tra lịch đăng Instagram Reels trên Meta Business Suite.".into(),
-                    subcommand: Some("inspect".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_text("ig_handle", "--ig-handle", "Instagram Handle", false, "@channel", ""),
-                        arg_text("page_id", "--page-id", "Page ID", false, "", ""),
-                        arg_bool("restart_if_no_cdp", "--restart-if-no-cdp", "Khởi động lại nếu thiếu CDP", false, ""),
-                        arg_text("out", "--out", "File ảnh đầu ra", false, "ig_mbs_inspect.png", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "upload".into(),
-                    label: "Đăng / Lên lịch Instagram Reel".into(),
-                    description: "Upload 1 Instagram Reel qua Meta Business Suite.".into(),
-                    subcommand: Some("upload".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_file("video", "--video", "File video", true, r"D:\videos\ig_reel.mp4"),
-                        arg_textarea("caption", "--caption", "Caption", true, "Nội dung Instagram Reel..."),
-                        arg_text("ig_handle", "--ig-handle", "Instagram Handle", false, "@channel", ""),
-                        arg_text("page_name", "--page-name", "Tên Page liên kết", false, "", ""),
-                        arg_text("page_id", "--page-id", "Page ID", false, "", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "profiles".into(),
-                    label: "Liệt kê profile & CDP".into(),
-                    description: "Xem danh sách profile HBrowser và trạng thái CDP.".into(),
-                    subcommand: Some("profiles".into()),
-                    uses_profile: false,
-                    profile_flag: None,
-                    args: Vec::new(),
-                },
-            ],
-        ),
-        "threads-shardx-scheduler" => (
-            "Threads Scheduler",
-            "scheduler",
-            "scripts/threads_shardx.py",
-            vec![
-                PluginActionSpec {
-                    id: "inspect".into(),
-                    label: "Kiểm tra bài hẹn lịch Threads".into(),
-                    description: "Mở threads.com và kiểm tra các bài video đang hẹn lịch.".into(),
-                    subcommand: Some("inspect".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_text("handle", "--handle", "Threads Handle", false, "@channel", ""),
-                        arg_bool("restart_if_no_cdp", "--restart-if-no-cdp", "Khởi động lại nếu thiếu CDP", false, ""),
-                        arg_text("out", "--out", "File ảnh đầu ra", false, "th_inspect.png", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "upload".into(),
-                    label: "Đăng / Lên lịch bài Threads".into(),
-                    description: "Upload 1 bài video lên Threads (hẹn lịch hoặc đăng ngay).".into(),
-                    subcommand: Some("upload".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_file("video", "--video", "File video", true, r"D:\videos\thread.mp4"),
-                        arg_textarea("caption", "--caption", "Caption", true, "Nội dung bài Threads..."),
-                        arg_select("mode", "--mode", "Chế độ", &["schedule", "now"], "schedule"),
-                        arg_text("schedule", "--schedule", "Lịch đăng", false, "2026-12-30 21:00", "Dùng khi chế độ là schedule."),
-                        arg_bool("submit", "--submit", "Bấm gửi thật (Submit)", false, "Tắt nếu chỉ muốn điền sẵn để xem trước."),
-                        arg_text("handle", "--handle", "Threads Handle", false, "@channel", ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "profiles".into(),
-                    label: "Liệt kê profile & CDP".into(),
-                    description: "Xem danh sách profile HBrowser và trạng thái CDP.".into(),
-                    subcommand: Some("profiles".into()),
-                    uses_profile: false,
-                    profile_flag: None,
-                    args: Vec::new(),
-                },
-            ],
-        ),
-        "flow-hbrowser" => (
-            "Google Flow (HBrowser)",
-            "flow",
-            "scripts/flow_hbrowser.py",
-            vec![
-                PluginActionSpec {
-                    id: "status".into(),
-                    label: "Kiểm tra session & credits Flow".into(),
-                    description: "Kiểm tra đăng nhập, gói cước và credit Google Flow trên profile.".into(),
-                    subcommand: Some("status".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_bool("all_flow", "--all-flow", "Quét tất cả Profile Flow 1/2/3", false, ""),
-                        arg_bool("restart_if_no_cdp", "--restart-if-no-cdp", "Khởi động lại nếu thiếu CDP", false, ""),
-                        arg_bool("keep_open", "--keep-open", "Giữ trình duyệt mở sau khi xong", true, ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "upload".into(),
-                    label: "Upload ảnh tham chiếu lên Flow".into(),
-                    description: "Tải ảnh Ingredient lên một project Google Flow.".into(),
-                    subcommand: Some("upload".into()),
-                    uses_profile: true,
-                    profile_flag: Some("--profile".into()),
-                    args: vec![
-                        arg_text("project", "--project", "Tên / ID Project Flow", true, "My Project", ""),
-                        arg_file("file", "--file", "File ảnh tham chiếu", true, r"D:\assets\ref.png"),
-                        arg_bool("no_create", "--no-create", "Không tự tạo project mới", false, ""),
-                        arg_bool("keep_open", "--keep-open", "Giữ trình duyệt mở sau khi xong", true, ""),
-                    ],
-                },
-                PluginActionSpec {
-                    id: "profiles".into(),
-                    label: "Liệt kê profile Flow".into(),
-                    description: "Xem các profile HBrowser và trạng thái CDP.".into(),
-                    subcommand: Some("profiles".into()),
-                    uses_profile: false,
-                    profile_flag: None,
-                    args: vec![
-                        arg_bool("flow_only", "--flow-only", "Chỉ hiện Profile Flow", true, ""),
-                    ],
-                },
-            ],
-        ),
-        _ => return None,
-    };
-    let entry = root.join(rel_entry);
-    if !entry.is_file() {
-        return None;
-    }
-    Some((name, category, rel_entry, entry, actions))
-}
-
-fn load_manifest_plugin(dir: &Path, source: &str, readonly: bool, default_category: &str) -> Option<PluginInfo> {
+fn load_manifest_plugin(dir: &Path) -> Option<PluginInfo> {
     let manifest_file = ["manifest.json", "hbrowser-plugin.json"]
         .into_iter()
         .map(|n| dir.join(n))
@@ -775,15 +392,23 @@ fn load_manifest_plugin(dir: &Path, source: &str, readonly: bool, default_catego
         if !entry_path.is_file() {
             return None;
         }
-        let id = if m.id.trim().is_empty() { dir_id.clone() } else { slugify(&m.id) };
-        let name = if m.name.trim().is_empty() { dir_id } else { m.name.trim().to_string() };
+        let id = if m.id.trim().is_empty() {
+            dir_id.clone()
+        } else {
+            slugify(&m.id)
+        };
+        let name = if m.name.trim().is_empty() {
+            dir_id
+        } else {
+            m.name.trim().to_string()
+        };
         let runtime = if m.runtime.trim().is_empty() {
             runtime_from_ext(&entry_path)
         } else {
             m.runtime.trim().to_ascii_lowercase()
         };
         let category = if m.category.trim().is_empty() {
-            default_category.to_string()
+            "custom".to_string()
         } else {
             m.category.trim().to_ascii_lowercase()
         };
@@ -804,36 +429,38 @@ fn load_manifest_plugin(dir: &Path, source: &str, readonly: bool, default_catego
             id,
             name,
             description: m.description,
-            version: if m.version.trim().is_empty() { default_version() } else { m.version },
-            source: source.to_string(),
+            version: if m.version.trim().is_empty() {
+                default_version()
+            } else {
+                m.version
+            },
+            source: "plugin".to_string(),
             category,
             root_dir: dir.to_string_lossy().into_owned(),
             entry_path: entry_path.to_string_lossy().into_owned(),
             runtime,
             has_doc: doc.is_some(),
-            readonly,
+            readonly: false,
             actions,
         });
     }
 
     let entry_path = first_script_entry(dir)?;
-    let (fm_name, fm_desc) = doc
-        .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|s| parse_frontmatter(&s))
-        .unwrap_or((None, None));
     Some(PluginInfo {
         id: slugify(&dir_id),
-        name: fm_name.unwrap_or_else(|| dir_id.clone()),
-        description: fm_desc.unwrap_or_else(|| format!("Script tự động ({})", entry_path.file_name().unwrap_or_default().to_string_lossy())),
+        name: dir_id,
+        description: format!(
+            "Script tự động ({})",
+            entry_path.file_name().unwrap_or_default().to_string_lossy()
+        ),
         version: default_version(),
-        source: source.to_string(),
-        category: default_category.to_string(),
+        source: "plugin".to_string(),
+        category: "custom".to_string(),
         root_dir: dir.to_string_lossy().into_owned(),
         entry_path: entry_path.to_string_lossy().into_owned(),
         runtime: runtime_from_ext(&entry_path),
         has_doc: doc.is_some(),
-        readonly,
+        readonly: false,
         actions: vec![PluginActionSpec {
             id: "run".into(),
             label: "Chạy script".into(),
@@ -847,15 +474,20 @@ fn load_manifest_plugin(dir: &Path, source: &str, readonly: bool, default_catego
 }
 
 fn discover_plugins() -> Vec<PluginInfo> {
+    let _ = seed_builtins(false);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
     if let Ok(pdir) = plugins_dir() {
         if let Ok(rd) = fs::read_dir(&pdir) {
-            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
             dirs.sort();
             for d in dirs {
-                if let Some(info) = load_manifest_plugin(&d, "plugin", false, "custom") {
+                if let Some(info) = load_manifest_plugin(&d) {
                     if seen.insert(info.id.clone()) {
                         out.push(info);
                     }
@@ -864,75 +496,17 @@ fn discover_plugins() -> Vec<PluginInfo> {
         }
     }
 
-    if let Some(sdir) = skills_dir() {
-        if let Ok(rd) = fs::read_dir(&sdir) {
-            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-            dirs.sort();
-            for d in dirs {
-                let Some(dir_name) = d.file_name().and_then(|s| s.to_str()) else { continue };
-                if seen.contains(dir_name) {
-                    continue;
-                }
-                if d.join("hbrowser-plugin.json").is_file() {
-                    if let Some(info) = load_manifest_plugin(&d, "skill", true, "custom") {
-                        if seen.insert(info.id.clone()) {
-                            out.push(info);
-                        }
-                    }
-                    continue;
-                }
-                if let Some((preset_name, category, _rel, entry, actions)) = preset_for_skill(dir_name, &d) {
-                    let doc = doc_path_of(&d);
-                    let (_fm_name, fm_desc) = doc
-                        .as_ref()
-                        .and_then(|p| fs::read_to_string(p).ok())
-                        .map(|s| parse_frontmatter(&s))
-                        .unwrap_or((None, None));
-                    if seen.insert(dir_name.to_string()) {
-                        out.push(PluginInfo {
-                            id: dir_name.to_string(),
-                            name: preset_name.to_string(),
-                            description: fm_desc.unwrap_or_default(),
-                            version: default_version(),
-                            source: "skill".to_string(),
-                            category: category.to_string(),
-                            root_dir: d.to_string_lossy().into_owned(),
-                            entry_path: entry.to_string_lossy().into_owned(),
-                            runtime: runtime_from_ext(&entry),
-                            has_doc: doc.is_some(),
-                            readonly: true,
-                            actions,
-                        });
-                    }
-                    continue;
-                }
-                // Generic discovery for other skills mentioning HBrowser / ShardBrowser / 40326 with scripts/*.py.
-                let doc = doc_path_of(&d);
-                let mentions_hbrowser = doc
-                    .as_ref()
-                    .and_then(|p| fs::read_to_string(p).ok())
-                    .is_some_and(|s| {
-                        let low = s.to_ascii_lowercase();
-                        low.contains("hbrowser") || low.contains("shardbrowser") || low.contains("40326")
-                    });
-                if mentions_hbrowser {
-                    if let Some(info) = load_manifest_plugin(&d, "skill", true, "custom") {
-                        if seen.insert(info.id.clone()) {
-                            out.push(info);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     out.sort_by(|a, b| {
         let ord = |p: &PluginInfo| match p.category.as_str() {
-            "scheduler" => 0,
-            "flow" => 1,
-            _ => 2,
+            "browser" => 0,
+            "network" => 1,
+            "account" => 2,
+            "utility" => 3,
+            _ => 4,
         };
-        ord(a).cmp(&ord(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        ord(a)
+            .cmp(&ord(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
 }
@@ -941,7 +515,7 @@ fn find_plugin(plugin_id: &str) -> Result<PluginInfo> {
     discover_plugins()
         .into_iter()
         .find(|p| p.id == plugin_id)
-        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy plugin/skill '{plugin_id}'."))
+        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy plugin '{plugin_id}'."))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path, budget: &mut u64) -> Result<()> {
@@ -973,7 +547,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path, budget: &mut u64) -> Result<()> {
 }
 
 fn unpack_zip_safe(zip_path: &Path, dst: &Path) -> Result<()> {
-    let file = fs::File::open(zip_path).with_context(|| format!("Không mở được file {}", zip_path.display()))?;
+    let file =
+        fs::File::open(zip_path).with_context(|| format!("Không mở được file {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("File zip không hợp lệ.")?;
     fs::create_dir_all(dst)?;
     let mut total: u64 = 0;
@@ -1011,10 +586,7 @@ fn unpack_zip_safe(zip_path: &Path, dst: &Path) -> Result<()> {
 }
 
 fn flatten_single_subdir(dir: &Path) -> Result<PathBuf> {
-    let entries: Vec<PathBuf> = fs::read_dir(dir)?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
     if entries.len() == 1 && entries[0].is_dir() {
         return Ok(entries[0].clone());
     }
@@ -1058,6 +630,30 @@ fn ensure_manifest_in(dir: &Path, id: &str, display_name: &str) -> Result<()> {
     Ok(())
 }
 
+fn find_publisher_python() -> Option<String> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            for rel in ["python/python.exe", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"] {
+                let cand = ancestor.join(rel);
+                if cand.is_file() && ancestor.join("publisher-engine").is_dir() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            for rel in ["python/python.exe", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"] {
+                let cand = ancestor.join(rel);
+                if cand.is_file() && ancestor.join("publisher-engine").is_dir() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_runtime_bin(runtime: &str, entry_path: &Path, root_dir: &Path) -> (String, Vec<String>) {
     match runtime {
         "python" => {
@@ -1067,27 +663,54 @@ fn resolve_runtime_bin(runtime: &str, entry_path: &Path, root_dir: &Path) -> (St
                     return (t.to_string(), vec![entry_path.to_string_lossy().into_owned()]);
                 }
             }
-            for rel in [".venv/Scripts/python.exe", "venv/Scripts/python.exe", ".venv/bin/python", "venv/bin/python"] {
+            for rel in [
+                ".venv/Scripts/python.exe",
+                "venv/Scripts/python.exe",
+                ".venv/bin/python",
+                "venv/bin/python",
+            ] {
                 let cand = root_dir.join(rel);
                 if cand.is_file() {
-                    return (cand.to_string_lossy().into_owned(), vec![entry_path.to_string_lossy().into_owned()]);
+                    return (
+                        cand.to_string_lossy().into_owned(),
+                        vec![entry_path.to_string_lossy().into_owned()],
+                    );
                 }
+            }
+            if let Some(py) = find_publisher_python() {
+                return (py, vec![entry_path.to_string_lossy().into_owned()]);
             }
             let bin = crate::publisher::resolve_python_bin(entry_path);
             (bin, vec![entry_path.to_string_lossy().into_owned()])
         }
-        "node" => ("node".to_string(), vec![entry_path.to_string_lossy().into_owned()]),
+        "node" => (
+            "node".to_string(),
+            vec![entry_path.to_string_lossy().into_owned()],
+        ),
         "shell" => {
             #[cfg(windows)]
             {
-                let ext = entry_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                let ext = entry_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if ext == "ps1" {
                     (
                         "powershell".to_string(),
-                        vec!["-NoProfile".into(), "-ExecutionPolicy".into(), "Bypass".into(), "-File".into(), entry_path.to_string_lossy().into_owned()],
+                        vec![
+                            "-NoProfile".into(),
+                            "-ExecutionPolicy".into(),
+                            "Bypass".into(),
+                            "-File".into(),
+                            entry_path.to_string_lossy().into_owned(),
+                        ],
                     )
                 } else {
-                    ("cmd".to_string(), vec!["/C".into(), entry_path.to_string_lossy().into_owned()])
+                    (
+                        "cmd".to_string(),
+                        vec!["/C".into(), entry_path.to_string_lossy().into_owned()],
+                    )
                 }
             }
             #[cfg(not(windows))]
@@ -1095,8 +718,20 @@ fn resolve_runtime_bin(runtime: &str, entry_path: &Path, root_dir: &Path) -> (St
                 ("sh".to_string(), vec![entry_path.to_string_lossy().into_owned()])
             }
         }
-        _ => ("python".to_string(), vec![entry_path.to_string_lossy().into_owned()]),
+        _ => (
+            "python".to_string(),
+            vec![entry_path.to_string_lossy().into_owned()],
+        ),
     }
+}
+
+fn cdp_http_from_ws(ws: &str) -> Option<String> {
+    let rest = ws.strip_prefix("ws://")?;
+    let host_port = rest.split('/').next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("http://{host_port}"))
 }
 
 fn split_extra_args(raw: &str) -> Vec<String> {
@@ -1157,7 +792,12 @@ fn push_log(app: &AppHandle, run_id: &str, plugin_id: &str, stream: &str, line: 
     );
 }
 
-fn finish_run_record(app: &AppHandle, run_id: &str, status: &str, exit_code: Option<i32>) -> Option<PluginRunRecord> {
+fn finish_run_record(
+    app: &AppHandle,
+    run_id: &str,
+    status: &str,
+    exit_code: Option<i32>,
+) -> Option<PluginRunRecord> {
     let rec = {
         let mut guard = active_runs().lock().unwrap_or_else(|e| e.into_inner());
         let mut rec = guard.remove(run_id)?;
@@ -1198,7 +838,16 @@ async fn execute_single_run(
     let mut cdp_ws = String::new();
     if ensure_cdp {
         if let Some(pid) = rec.profile_id.as_deref() {
-            push_log(&app, &run_id, &plugin_id, "system", format!("Đang đảm bảo cổng CDP cho profile {}...", rec.profile_name.as_deref().unwrap_or(pid)));
+            push_log(
+                &app,
+                &run_id,
+                &plugin_id,
+                "system",
+                format!(
+                    "Đang đảm bảo cổng CDP cho profile {}...",
+                    rec.profile_name.as_deref().unwrap_or(pid)
+                ),
+            );
             match crate::publisher::ensure_profile_cdp_opts(pid, false).await {
                 Ok(ws) => {
                     cdp_ws = ws;
@@ -1243,7 +892,13 @@ async fn execute_single_run(
         }
         if val.is_empty() {
             if spec.required {
-                push_log(&app, &run_id, &plugin_id, "stderr", format!("Thiếu tham số bắt buộc: {}", spec.label));
+                push_log(
+                    &app,
+                    &run_id,
+                    &plugin_id,
+                    "stderr",
+                    format!("Thiếu tham số bắt buộc: {}", spec.label),
+                );
                 finish_run_record(&app, &run_id, "failed", None);
                 return "failed".to_string();
             }
@@ -1256,7 +911,18 @@ async fn execute_single_run(
     }
     argv.extend(split_extra_args(&extra_args));
 
-    let api_port = crate::settings::load().map(|s| s.api_port).unwrap_or(40326);
+    let loaded_settings = crate::settings::load().ok();
+    let api_port = loaded_settings.as_ref().map(|s| s.api_port).unwrap_or(40326);
+    let api_token = loaded_settings
+        .as_ref()
+        .filter(|s| !s.api_secret.is_empty())
+        .and_then(|s| crate::api::mint(&s.api_secret, 3600).ok())
+        .unwrap_or_default();
+    let data_dir = crate::store::config_root()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     let mut cmd = Command::new(&bin);
     cmd.args(&argv)
         .current_dir(&root_dir)
@@ -1268,6 +934,12 @@ async fn execute_single_run(
         .env("HBROWSER_API_URL", format!("http://127.0.0.1:{api_port}"))
         .env("HBROWSER_PLUGIN_ID", &plugin.id)
         .env("HBROWSER_ACTION_ID", &action.id);
+    if !api_token.is_empty() {
+        cmd.env("HBROWSER_API_TOKEN", &api_token);
+    }
+    if !data_dir.is_empty() {
+        cmd.env("HBROWSER_DATA_DIR", &data_dir);
+    }
     if let Some(pid) = rec.profile_id.as_deref() {
         cmd.env("HBROWSER_PROFILE_ID", pid);
     }
@@ -1276,16 +948,31 @@ async fn execute_single_run(
     }
     if !cdp_ws.is_empty() {
         cmd.env("HBROWSER_CDP_WS", &cdp_ws);
+        if let Some(http_url) = cdp_http_from_ws(&cdp_ws) {
+            cmd.env("HBROWSER_CDP_HTTP", http_url);
+        }
     }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    push_log(&app, &run_id, &plugin_id, "system", format!("> {} {}", bin, argv.join(" ")));
+    push_log(
+        &app,
+        &run_id,
+        &plugin_id,
+        "system",
+        format!("> {} {}", bin, argv.join(" ")),
+    );
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            push_log(&app, &run_id, &plugin_id, "stderr", format!("Không thể khởi chạy '{bin}': {e}"));
+            push_log(
+                &app,
+                &run_id,
+                &plugin_id,
+                "stderr",
+                format!("Không thể khởi chạy '{bin}': {e}"),
+            );
             finish_run_record(&app, &run_id, "failed", None);
             return "failed".to_string();
         }
@@ -1333,22 +1020,46 @@ async fn execute_single_run(
     }
 
     let (status, code) = if cancelled {
-        push_log(&app, &run_id, &plugin_id, "system", "Đã dừng tiến trình theo yêu cầu.".to_string());
+        push_log(
+            &app,
+            &run_id,
+            &plugin_id,
+            "system",
+            "Đã dừng tiến trình theo yêu cầu.".to_string(),
+        );
         ("stopped", None)
     } else {
         match exit_status {
             Some(Ok(st)) => {
                 let code = st.code();
                 if st.success() {
-                    push_log(&app, &run_id, &plugin_id, "system", format!("Hoàn tất (exit code {:?}).", code));
+                    push_log(
+                        &app,
+                        &run_id,
+                        &plugin_id,
+                        "system",
+                        format!("Hoàn tất (exit code {:?}).", code),
+                    );
                     ("success", code)
                 } else {
-                    push_log(&app, &run_id, &plugin_id, "stderr", format!("Kết thúc với lỗi (exit code {:?}).", code));
+                    push_log(
+                        &app,
+                        &run_id,
+                        &plugin_id,
+                        "stderr",
+                        format!("Kết thúc với lỗi (exit code {:?}).", code),
+                    );
                     ("failed", code)
                 }
             }
             Some(Err(e)) => {
-                push_log(&app, &run_id, &plugin_id, "stderr", format!("Lỗi theo dõi tiến trình: {e}"));
+                push_log(
+                    &app,
+                    &run_id,
+                    &plugin_id,
+                    "stderr",
+                    format!("Lỗi theo dõi tiến trình: {e}"),
+                );
                 ("failed", None)
             }
             None => ("failed", None),
@@ -1372,7 +1083,13 @@ fn run_plugin_internal(
         .iter()
         .find(|a| a.id == req.action_id)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy action '{}' trong plugin '{}'.", req.action_id, plugin.name))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Không tìm thấy action '{}' trong plugin '{}'.",
+                req.action_id,
+                plugin.name
+            )
+        })?;
 
     let targets: Vec<Option<(String, String)>> = if action.uses_profile && !req.profile_ids.is_empty() {
         req.profile_ids
@@ -1429,7 +1146,10 @@ fn run_plugin_internal(
     let sched_id_bg = schedule_id.clone();
 
     if let Some(sid) = schedule_id {
-        active_schedules().lock().unwrap_or_else(|e| e.into_inner()).insert(sid);
+        active_schedules()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sid);
     }
 
     tauri::async_runtime::spawn(async move {
@@ -1451,7 +1171,10 @@ fn run_plugin_internal(
             }
         }
         if let Some(sid) = sched_id_bg {
-            active_schedules().lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
+            active_schedules()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sid);
             let _ = mutate_state(|st| {
                 if let Some(s) = st.schedules.iter_mut().find(|x| x.id == sid) {
                     s.last_status = Some(last_status.clone());
@@ -1492,11 +1215,25 @@ fn compute_next_run_ms(schedule: &PluginSchedule, from_ms: u64) -> Option<u64> {
             } else {
                 let tomorrow = now.date_naive().succ_opt()?;
                 Local
-                    .with_ymd_and_hms(tomorrow.year(), tomorrow.month(), tomorrow.day(), t.hour(), t.minute(), 0)
+                    .with_ymd_and_hms(
+                        tomorrow.year(),
+                        tomorrow.month(),
+                        tomorrow.day(),
+                        t.hour(),
+                        t.minute(),
+                        0,
+                    )
                     .single()
                     .or_else(|| {
                         Local
-                            .with_ymd_and_hms(tomorrow.year(), tomorrow.month(), tomorrow.day(), t.hour(), t.minute(), 0)
+                            .with_ymd_and_hms(
+                                tomorrow.year(),
+                                tomorrow.month(),
+                                tomorrow.day(),
+                                t.hour(),
+                                t.minute(),
+                                0,
+                            )
                             .earliest()
                     })?
             };
@@ -1511,6 +1248,9 @@ pub fn start_scheduler(app: AppHandle) {
     if started.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    tauri::async_runtime::spawn_blocking(|| {
+        let _ = seed_builtins(false);
+    });
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(SCHEDULER_TICK_SECS)).await;
@@ -1550,7 +1290,9 @@ pub fn start_scheduler(app: AppHandle) {
                         extra_args: s.extra_args.clone(),
                         ensure_cdp: s.ensure_cdp,
                     };
-                    if let Err(e) = run_plugin_internal(app.clone(), req, "schedule", Some(s.id.clone())) {
+                    if let Err(e) =
+                        run_plugin_internal(app.clone(), req, "schedule", Some(s.id.clone()))
+                    {
                         let msg = format!("failed: {e}");
                         let _ = mutate_state(|st| {
                             if let Some(item) = st.schedules.iter_mut().find(|x| x.id == s.id) {
@@ -1573,6 +1315,17 @@ pub async fn plugin_list() -> Result<Vec<PluginInfo>, String> {
     tokio::task::spawn_blocking(discover_plugins)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_restore_defaults(force: Option<bool>) -> Result<Vec<PluginInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        seed_builtins(force.unwrap_or(true))?;
+        Ok::<Vec<PluginInfo>, anyhow::Error>(discover_plugins())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1610,7 +1363,11 @@ pub async fn plugin_import(src_path: String) -> Result<PluginInfo, String> {
         let _ = fs::remove_dir_all(&stage);
         let imported = (|| -> Result<PluginInfo> {
             let content_root = if src.is_file() {
-                let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                let ext = src
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if ext != "zip" {
                     bail!("Chỉ hỗ trợ file .zip hoặc thư mục plugin.");
                 }
@@ -1629,8 +1386,9 @@ pub async fn plugin_import(src_path: String) -> Result<PluginInfo, String> {
                 idx += 1;
             }
             let final_dir = base_dir.join(&target_slug);
-            fs::rename(&content_root, &final_dir).context("Không thể đưa plugin vào thư mục plugins.")?;
-            load_manifest_plugin(&final_dir, "plugin", false, "custom")
+            fs::rename(&content_root, &final_dir)
+                .context("Không thể đưa plugin vào thư mục plugins.")?;
+            load_manifest_plugin(&final_dir)
                 .ok_or_else(|| anyhow::anyhow!("Plugin sau khi import không đọc được manifest.json."))
         })();
         let _ = fs::remove_dir_all(&stage);
@@ -1648,7 +1406,13 @@ pub async fn plugin_create_template(name: String, runtime: Option<String>) -> Re
         if display_name.is_empty() {
             bail!("Vui lòng nhập tên plugin.");
         }
-        let rt = match runtime.as_deref().unwrap_or("python").trim().to_ascii_lowercase().as_str() {
+        let rt = match runtime
+            .as_deref()
+            .unwrap_or("python")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "node" | "js" => "node",
             _ => "python",
         };
@@ -1669,7 +1433,9 @@ pub async fn plugin_create_template(name: String, runtime: Option<String>) -> Re
                 r#"// Starter HBrowser Automation Plugin: {display_name}
 console.log("=== {display_name} ===");
 console.log("API URL:", process.env.HBROWSER_API_URL || "");
+console.log("Data Dir:", process.env.HBROWSER_DATA_DIR || "");
 console.log("Profile:", process.env.HBROWSER_PROFILE_NAME || "(none)", process.env.HBROWSER_PROFILE_ID || "");
+console.log("CDP HTTP:", process.env.HBROWSER_CDP_HTTP || "(none)");
 console.log("CDP WS:", process.env.HBROWSER_CDP_WS || "(none)");
 console.log("Args:", process.argv.slice(2).join(" "));
 "#
@@ -1683,7 +1449,9 @@ import sys
 def main():
     print("=== {display_name} ===")
     print("API URL:", os.environ.get("HBROWSER_API_URL", ""))
+    print("Data Dir:", os.environ.get("HBROWSER_DATA_DIR", ""))
     print("Profile:", os.environ.get("HBROWSER_PROFILE_NAME", "(none)"), os.environ.get("HBROWSER_PROFILE_ID", ""))
+    print("CDP HTTP:", os.environ.get("HBROWSER_CDP_HTTP", "(none)"))
     print("CDP WS:", os.environ.get("HBROWSER_CDP_WS", "(none)"))
     print("Args:", sys.argv[1:])
 
@@ -1694,7 +1462,7 @@ if __name__ == "__main__":
         };
         fs::write(dir.join(entry_file), starter_code)?;
         let readme = format!(
-            "# {display_name}\n\nPlugin mẫu cho **HBrowser Automation Hub**.\n\n## Biến môi trường được truyền tự động\n- `HBROWSER_API_URL`: Địa chỉ local API (mặc định `http://127.0.0.1:40326`)\n- `HBROWSER_PROFILE_ID`: ID profile được chọn\n- `HBROWSER_PROFILE_NAME`: Tên profile được chọn\n- `HBROWSER_CDP_WS`: WebSocket CDP khi bật **Mở sẵn CDP cho profile**\n"
+            "# {display_name}\n\nPlugin mẫu cho **HBrowser Automation Hub**.\n\n## Biến môi trường được truyền tự động\n- `HBROWSER_API_URL`: Địa chỉ local API (mặc định `http://127.0.0.1:40326`)\n- `HBROWSER_API_TOKEN`: Bearer JWT tạm thời (hết hạn sau 1 giờ)\n- `HBROWSER_DATA_DIR`: Thư mục `portable-data`\n- `HBROWSER_PROFILE_ID`: ID profile được chọn\n- `HBROWSER_PROFILE_NAME`: Tên profile được chọn\n- `HBROWSER_CDP_HTTP`: HTTP endpoint CDP (`http://127.0.0.1:<port>`)\n- `HBROWSER_CDP_WS`: WebSocket CDP khi bật **Mở sẵn CDP**\n"
         );
         fs::write(dir.join("README.md"), readme)?;
         let manifest = serde_json::json!({
@@ -1728,7 +1496,7 @@ if __name__ == "__main__":
             ]
         });
         fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
-        load_manifest_plugin(&dir, "plugin", false, "custom")
+        load_manifest_plugin(&dir)
             .ok_or_else(|| anyhow::anyhow!("Không đọc lại được manifest vừa tạo."))
     })
     .await
@@ -1740,9 +1508,6 @@ if __name__ == "__main__":
 pub async fn plugin_delete(plugin_id: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let plugin = find_plugin(&plugin_id)?;
-        if plugin.readonly || plugin.source != "plugin" {
-            bail!("Không thể xóa skill hệ thống — chỉ xóa được plugin trong portable-data/plugins.");
-        }
         let base = fs::canonicalize(plugins_dir()?)?;
         let target = fs::canonicalize(Path::new(&plugin.root_dir))?;
         if target.parent() != Some(base.as_path()) {
@@ -1804,7 +1569,10 @@ pub async fn plugin_schedules_list() -> Result<Vec<PluginSchedule>, String> {
 }
 
 #[tauri::command]
-pub async fn plugin_schedule_save(app: AppHandle, mut schedule: PluginSchedule) -> Result<PluginSchedule, String> {
+pub async fn plugin_schedule_save(
+    app: AppHandle,
+    mut schedule: PluginSchedule,
+) -> Result<PluginSchedule, String> {
     if schedule.name.trim().is_empty() {
         return Err("Vui lòng nhập tên lịch chạy.".to_string());
     }
@@ -1849,7 +1617,11 @@ pub async fn plugin_schedule_delete(app: AppHandle, id: String) -> Result<(), St
 }
 
 #[tauri::command]
-pub async fn plugin_schedule_toggle(app: AppHandle, id: String, enabled: bool) -> Result<PluginSchedule, String> {
+pub async fn plugin_schedule_toggle(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<PluginSchedule, String> {
     let updated = mutate_state(|st| {
         let Some(s) = st.schedules.iter_mut().find(|x| x.id == id) else {
             bail!("Không tìm thấy lịch chạy '{id}'.");
