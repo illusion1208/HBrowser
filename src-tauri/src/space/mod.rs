@@ -1190,11 +1190,6 @@ pub mod extensions {
         local::updates::check(&env).await
     }
 
-    /// Whether a proxy is chosen for the Web Store (#154); without one nothing reaches it.
-    pub fn store_proxy_chosen() -> bool {
-        local::store_proxy_chosen()
-    }
-
     /// When the store was last asked, unix seconds; 0 never.
     pub fn updates_checked_at() -> u64 {
         Env::real(None).map_or(0, |env| local::updates::load(&env.book).last_check_at)

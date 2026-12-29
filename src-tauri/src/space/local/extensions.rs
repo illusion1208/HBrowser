@@ -479,17 +479,8 @@ pub(in crate::space) async fn download(raw: &str, to: &Path) -> Result<()> {
     fetch(&url, to, &ua, DOWNLOAD_MAX, &|_| {}).await
 }
 
-/// What every Web Store call says while no proxy is chosen for it (#154).
-pub(crate) const NO_STORE_PROXY: &str =
-    "choose a proxy for the Web Store in Settings: the launcher does not reach the store from this computer's IP";
-
-/// Whether a proxy for the Web Store is chosen in Settings.
-pub(crate) fn store_proxy_chosen() -> bool {
-    crate::settings::load().ok().and_then(|s| s.store_proxy).is_some_and(|id| !id.trim().is_empty())
-}
-
-/// A client for `url` through the proxy chosen for the Web Store (#154), never
-/// straight from this computer. A loopback address (tests, a local mirror) goes direct.
+/// A client for `url` through the proxy chosen for the Web Store when set, or
+/// direct when `store_proxy` is unset. A loopback address always goes direct.
 fn store_client(url: &str, ua: &str) -> std::result::Result<reqwest::ClientBuilder, String> {
     let builder = reqwest::Client::builder().user_agent(ua);
     let loopback = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| {
@@ -498,8 +489,9 @@ fn store_client(url: &str, ua: &str) -> std::result::Result<reqwest::ClientBuild
     if loopback {
         return Ok(builder.no_proxy());
     }
-    let id = crate::settings::load().ok().and_then(|s| s.store_proxy).filter(|id| !id.trim().is_empty());
-    let id = id.ok_or_else(|| NO_STORE_PROXY.to_string())?;
+    let Some(id) = crate::settings::load().ok().and_then(|s| s.store_proxy).filter(|id| !id.trim().is_empty()) else {
+        return Ok(builder.no_proxy());
+    };
     // The space's own list: a team's proxy when one was chosen in a team.
     let entry = crate::space::proxy::get(&id)
         .map_err(|e| e.to_string())?
